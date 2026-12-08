@@ -34,17 +34,15 @@ const PERM_DEFS = [
 ]
 
 /**
- * Two items are "similar" if they share the same SKU, the same name,
- * or identical sorted base dimensions (within 0.5" tolerance).
- * Used to prefer stacking like-cases together before mixing.
+ * Similar cases must have the same group and exact length, width, and height.
+ * Names and SKUs alone do not make differently sized cases stack-compatible.
  */
 function isSimilar(a, b) {
   if (!a || !b) return false
-  if (a.sku && b.sku && a.sku === b.sku) return true
-  if (a.name && b.name && a.name === b.name) return true
-  const dims = (item) => [item.length, item.width, item.height].sort((x, y) => x - y)
-  const da = dims(a), db = dims(b)
-  return da.every((v, i) => Math.abs(v - db[i]) < 0.5)
+  return String(a.group_id ?? '') === String(b.group_id ?? '') &&
+    Number(a.length) === Number(b.length) &&
+    Number(a.width) === Number(b.width) &&
+    Number(a.height) === Number(b.height)
 }
 
 function getOrientations(item) {
@@ -138,7 +136,7 @@ function getExtremePoints(placed, truck) {
   })
 }
 
-export function runBinPacking(items, truck, stackPrefs = []) {
+export function runBinPacking(items, truck, stackPrefs = [], stackingPriority = 'similar', rotationPrefs = {}) {
   // Build a fast lookup: bottom_case_id → Set of preferred top_case_ids (sorted by count desc)
   const prefMap = new Map() // bottomId → Map<topId, count>
   for (const p of stackPrefs) {
@@ -204,6 +202,14 @@ export function runBinPacking(items, truck, stackPrefs = []) {
     const noStackOnTop     = unit.allow_stacking_on_top === 0 || unit.allow_stacking_on_top === false
     const floorOnly        = unit.load_zone === 'floor_only'
     const orientations = getOrientations(unit)
+    const preferredRotation = rotationPrefs[String(unit.id)]
+    if (preferredRotation) {
+      orientations.sort((a, b) => {
+        const aMatches = a.l === preferredRotation.l && a.w === preferredRotation.w && a.h === preferredRotation.h
+        const bMatches = b.l === preferredRotation.l && b.w === preferredRotation.w && b.h === preferredRotation.h
+        return Number(bMatches) - Number(aMatches)
+      })
+    }
     const unitWeight = unit.weight || 0
 
     // Find the topmost placed item in the column that contains extreme point ep
@@ -220,17 +226,18 @@ export function runBinPacking(items, truck, stackPrefs = []) {
       const aStacked = a.z > 0.001
       const bStacked = b.z > 0.001
 
-      // Highest priority: user-preferred stacking pair (learned from manual overrides)
+      // Floor-first mode fills available floor positions before using stacking positions.
+      if (stackingPriority === 'floor' && aStacked !== bStacked) return aStacked ? 1 : -1
+
+      // Learned preferences and matching-case stacks take priority in similar-case mode.
       const aTop = aStacked ? topAt(a) : null
       const bTop = bStacked ? topAt(b) : null
-      const aPref = aTop ? hasPref(unit, aTop) : 0
-      const bPref = bTop ? hasPref(unit, bTop) : 0
-      if (aPref !== bPref) return bPref - aPref  // higher pref score first
+      const aPref = stackingPriority === 'similar' && aTop ? hasPref(unit, aTop) : 0
+      const bPref = stackingPriority === 'similar' && bTop ? hasPref(unit, bTop) : 0
+      if (aPref !== bPref) return bPref - aPref
 
-      // Second priority: stacking on a matching similar case already placed.
-      // This proactively pairs like-cases before grabbing new floor space.
-      const aSim = aStacked && isSimilar(unit, aTop)
-      const bSim = bStacked && isSimilar(unit, bTop)
+      const aSim = stackingPriority === 'similar' && aStacked && isSimilar(unit, aTop)
+      const bSim = stackingPriority === 'similar' && bStacked && isSimilar(unit, bTop)
       if (aSim && !bSim) return -1
       if (!aSim && bSim) return 1
 
@@ -244,6 +251,10 @@ export function runBinPacking(items, truck, stackPrefs = []) {
       return a.y - b.y
     })
 
+    const hasAvailableFloorPosition = stackingPriority === 'floor' && orientations.some(({ l, w, h }) =>
+      eps.some(ep => fitsInTruck(ep.x, ep.y, 0, l, w, h, truck) && !overlaps(ep.x, ep.y, 0, l, w, h, packed))
+    )
+
     // floor_only: try floor EPs first; only use stacked EPs if no floor position works
     const floorEps   = floorOnly ? eps.filter(ep => ep.z <= 0.001) : null
     const epsToTry   = floorOnly && floorEps.length > 0 ? floorEps : eps
@@ -253,7 +264,6 @@ export function runBinPacking(items, truck, stackPrefs = []) {
       for (const ori of orientations) {
         const { l: bl, w: bw, h: bh, isRotated, isTipped } = ori
 
-        if (!canStackOnOthers && ep.z > 0.001) continue
         // floor_only: skip elevated EPs when floor space exists
         if (!epsAllowStack && ep.z > 0.001) continue
 
@@ -261,7 +271,10 @@ export function runBinPacking(items, truck, stackPrefs = []) {
         const candidateZs = [...new Set([floorZ, ep.z])].sort((a, b) => a - b)
 
         for (const cz of candidateZs) {
-          if (!canStackOnOthers && cz > 0.001) continue
+          if (hasAvailableFloorPosition && cz > 0.001) continue
+          const below = cz > 0.001 ? getItemsDirectlyBelow(ep.x, ep.y, cz, bl, bw, packed) : []
+          const matchingStack = unit.stack_similar && below.length > 0 && below.every(b => b.stack_similar && isSimilar(unit, b))
+          if (cz > 0.001 && !canStackOnOthers && !matchingStack) continue
           // floor_only: skip stacking when floor space exists
           if (!epsAllowStack && cz > 0.001) continue
           if (!fitsInTruck(ep.x, ep.y, cz, bl, bw, bh, truck)) continue
@@ -269,14 +282,14 @@ export function runBinPacking(items, truck, stackPrefs = []) {
 
           // --- Stacking constraints ---
           if (cz > 0.001) {
-            if (!canStackOnOthers) continue
-            const below = getItemsDirectlyBelow(ep.x, ep.y, cz, bl, bw, packed)
             if (below.length === 0) continue
 
-            // Stack count limit: max 3 high; max 2 high if 3rd case exceeds 7 ft (84")
-            const maxBelowCount = Math.max(...below.map(b => b.stackCount || 1))
-            if (maxBelowCount >= 3) continue
-            if (maxBelowCount >= 2 && (cz + bh) > 84) continue
+            // Enforce the tightest configured height limit in this stack; zero means unlimited.
+            const newStackCount = Math.max(...below.map(b => b.stackCount || 1)) + 1
+            const stackLimits = [unit, ...below]
+              .map(item => parseInt(item.max_stack_qty, 10) || 0)
+              .filter(limit => limit > 0)
+            if (stackLimits.length && newStackCount > Math.min(...stackLimits)) continue
 
             let stackOk = true
             for (const b of below) {
@@ -301,7 +314,6 @@ export function runBinPacking(items, truck, stackPrefs = []) {
 
           // --- Place the item ---
           const packedIdx = packed.length
-          const below = cz > 0.001 ? getItemsDirectlyBelow(ep.x, ep.y, cz, bl, bw, packed) : []
           let stackedOn = null
           const stackCount = below.length > 0
             ? Math.max(...below.map(b => b.stackCount || 1)) + 1

@@ -23,7 +23,7 @@ const DEFAULT_CASE = {
   length: 24, width: 24, height: 24, weight: 0,
   color: '#f59e0b', notes: '', items: [],
   can_rotate_lr: 1, can_tip_side: 1, can_flip: 1,
-  can_stack_on_others: 1, allow_stacking_on_top: 1,
+  can_stack_on_others: 1, allow_stacking_on_top: 1, stack_similar: 0,
   max_stack_qty: 0, max_stack_weight: 0,
   load_zone: '',
 }
@@ -1246,8 +1246,9 @@ export default function Items() {
                   ['can_rotate_lr', 'Can rotate left/right'],
                   ['can_tip_side', 'Can tip on side'],
                   ['can_flip', 'Can flip upside down'],
-                  ['can_stack_on_others', 'Can stack on other cases'],
+                  ['can_stack_on_others', 'Can stack on other cases (different sizes)'],
                   ['allow_stacking_on_top', 'Allow stacking on top'],
+                  ['stack_similar', 'Stack same-size cases in same group'],
                 ].map(([k, label]) => (
                   <label key={k} className="flex items-center justify-between bg-white/5 rounded-lg px-3 py-2 cursor-pointer">
                     <span className="text-sm text-white/80">{label}</span>

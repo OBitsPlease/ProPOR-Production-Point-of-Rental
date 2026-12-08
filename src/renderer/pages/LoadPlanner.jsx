@@ -3,8 +3,40 @@ import { useParams, useNavigate } from 'react-router-dom'
 import { Play, Save, FileText, Plus, ChevronDown, AlertTriangle, CheckCircle2, Archive, DownloadCloud, Move, RotateCcw, Check, Truck, Layers } from 'lucide-react'
 import { runBinPacking, generateCallSheet } from '../utils/binPacking'
 import { generateLoadPlanPDF } from '../utils/pdfReport'
+import { formatFeetAndInches, getLoadMetrics } from '../utils/loadMetrics'
 import TruckViewer3D from '../components/TruckViewer3D'
 import MultiTruckSetup from '../components/MultiTruckSetup'
+
+function LoadMetricCards({ packed, truck }) {
+  if (!truck) return null
+  const metrics = getLoadMetrics(packed, truck)
+  const cards = [
+    {
+      label: 'Floor space from last case to door',
+      value: formatFeetAndInches(metrics.doorClearance),
+      detail: 'Clear floor length remaining at the door end',
+      color: 'text-cyan-300',
+    },
+    {
+      label: 'Tallest stack',
+      value: formatFeetAndInches(metrics.tallestStack),
+      detail: `Truck height ${formatFeetAndInches(metrics.truckHeight)} · ${formatFeetAndInches(metrics.headroom)} headroom`,
+      color: metrics.headroom <= 0 ? 'text-red-400' : 'text-emerald-300',
+    },
+  ]
+
+  return (
+    <div className="grid grid-cols-2 gap-3 border-t border-dark-600 bg-dark-900 p-3 sm:p-4">
+      {cards.map(card => (
+        <div key={card.label} className="min-w-0 rounded-xl border border-dark-600 bg-dark-800 px-4 py-3">
+          <div className="text-xs font-medium text-gray-400">{card.label}</div>
+          <div className={`mt-1 text-xl font-bold tabular-nums ${card.color}`}>{card.value}</div>
+          <div className="mt-1 truncate text-xs text-gray-500">{card.detail}</div>
+        </div>
+      ))}
+    </div>
+  )
+}
 
 export default function LoadPlanner() {
   const { planId, eventId } = useParams()
@@ -15,6 +47,10 @@ export default function LoadPlanner() {
   const [depts, setDepts] = useState([])
   const [selectedTruckId, setSelectedTruckId] = useState('')
   const [planName, setPlanName] = useState('New Load Plan')
+  const [stackingPriority, setStackingPriority] = useState(() => localStorage.getItem('tp_stacking_priority') || 'similar')
+  const [rotationPrefs, setRotationPrefs] = useState(() => {
+    try { return JSON.parse(localStorage.getItem('tp_case_rotation_prefs') || '{}') } catch { return {} }
+  })
   const [eventWarehouseNotes, setEventWarehouseNotes] = useState('')
   const [result, setResult] = useState(null) // { packed, unpacked, utilization, totalWeight, callSheet }
   const [saving, setSaving] = useState(false)
@@ -132,7 +168,7 @@ export default function LoadPlanner() {
       if (window.electronAPI?.stackPrefs) {
         try { stackPrefs = await window.electronAPI.stackPrefs.getAll() } catch(e) {}
       }
-      const r = runBinPacking(cases, selectedTruck, stackPrefs)
+      const r = runBinPacking(cases, selectedTruck, stackPrefs, stackingPriority, rotationPrefs)
       setResult(r)
       setAlgoResult(r)
       setUndoStack([])
@@ -158,7 +194,7 @@ export default function LoadPlanner() {
       // Update position
       const newPacked = prev.packed.map(b =>
         (b.id === movedBox.id && b.unitIndex === movedBox.unitIndex)
-          ? { ...b, x: movedBox.x, y: movedBox.y, z: movedBox.z }
+          ? { ...b, ...movedBox }
           : b
       )
 
@@ -239,6 +275,15 @@ export default function LoadPlanner() {
     return () => window.removeEventListener('keydown', handleKeyDown)
   }, [editMode, selectedTruck, multiTruckMode, truckSlots, activeSlotIdx, slotUndo])
 
+  const rememberRotation = useCallback((box) => {
+    const next = {
+      ...rotationPrefs,
+      [String(box.id)]: { l: box.l, w: box.w, h: box.h, isRotated: !!box.isRotated, isTipped: !!box.isTipped },
+    }
+    setRotationPrefs(next)
+    localStorage.setItem('tp_case_rotation_prefs', JSON.stringify(next))
+  }, [rotationPrefs])
+
   const resetToAlgo = () => {
     if (!algoResult) return
     setResult(algoResult)
@@ -261,7 +306,7 @@ export default function LoadPlanner() {
         const truck = trucks.find(t => t.id === slot.truckId)
         const slotCases = cases.filter(c => slot.caseIds.includes(c.id))
         if (!truck) return { ...slot, result: null, algoResult: null }
-        const r = runBinPacking(slotCases, truck, stackPrefs)
+        const r = runBinPacking(slotCases, truck, stackPrefs, stackingPriority, rotationPrefs)
         slotUndoRefs.current[i] = []
         return { ...slot, result: r, algoResult: r, editMode: false, undoStack: [], hasManualOverrides: false }
       })
@@ -281,7 +326,7 @@ export default function LoadPlanner() {
       slotUndoRefs.current[slotIdx] = newStack
       const newPacked = s.result.packed.map(b =>
         (b.id === movedBox.id && b.unitIndex === movedBox.unitIndex)
-          ? { ...b, x: movedBox.x, y: movedBox.y, z: movedBox.z }
+          ? { ...b, ...movedBox }
           : b
       )
       const sorted = [...newPacked].sort((a, bx) => {
@@ -465,6 +510,25 @@ export default function LoadPlanner() {
             >
               <option value="">Select a truck...</option>
               {trucks.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+            </select>
+            <ChevronDown size={14} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" />
+          </div>
+
+          <label className="label mt-3 block">Stacking Priority</label>
+          <div className="relative">
+            <select
+              className="input-field appearance-none pr-8"
+              value={stackingPriority}
+              onChange={e => {
+                const priority = e.target.value
+                setStackingPriority(priority)
+                localStorage.setItem('tp_stacking_priority', priority)
+              }}
+              aria-label="Stacking priority"
+              title="Choose whether to stack similar cases or fill floor space first"
+            >
+              <option value="similar">Stack similar cases</option>
+              <option value="floor">Fill floor space first</option>
             </select>
             <ChevronDown size={14} className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-500 pointer-events-none" />
           </div>
@@ -717,7 +781,7 @@ export default function LoadPlanner() {
                   : 'border-dark-500 text-gray-400 hover:text-gray-200 hover:bg-dark-600'
               }`}
             >
-              <Move size={12} /> {(multiTruckMode ? activeSlot?.editMode : editMode) ? 'Exit Edit Mode' : 'Edit Layout'}
+              <Move size={12} /> {(multiTruckMode ? activeSlot?.editMode : editMode) ? 'Exit Edit Mode' : 'Edit Layout / Rotate Cases'}
             </button>
             {(multiTruckMode ? activeSlot?.editMode : editMode) && (
               <>
@@ -770,14 +834,18 @@ export default function LoadPlanner() {
         {/* 3D viewer */}
         {multiTruckMode ? (
           activeSlot?.result ? (
-            <div className="flex-1 overflow-hidden">
-              <TruckViewer3D
-                key={activeSlotIdx}
-                truck={activeSlotTruck}
-                packed={activeSlot.result.packed}
-                editMode={activeSlot.editMode}
-                onBoxMoved={(box) => handleSlotBoxMoved(activeSlotIdx, box)}
-              />
+            <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+              <div className="flex-1 min-h-0 overflow-hidden">
+                <TruckViewer3D
+                  key={activeSlotIdx}
+                  truck={activeSlotTruck}
+                  packed={activeSlot.result.packed}
+                  editMode={activeSlot.editMode}
+                  onBoxMoved={(box) => handleSlotBoxMoved(activeSlotIdx, box)}
+                  onRememberRotation={rememberRotation}
+                />
+              </div>
+              <LoadMetricCards packed={activeSlot.result.packed} truck={activeSlotTruck} />
             </div>
           ) : (
             <div className="flex flex-col items-center justify-center h-full text-gray-600 gap-3">
@@ -788,13 +856,17 @@ export default function LoadPlanner() {
             </div>
           )
         ) : result ? (
-          <div className="flex-1 overflow-hidden">
-            <TruckViewer3D
-              truck={selectedTruck}
-              packed={result.packed}
-              editMode={editMode}
-              onBoxMoved={handleBoxMoved}
-            />
+          <div className="flex flex-1 min-h-0 flex-col overflow-hidden">
+            <div className="flex-1 min-h-0 overflow-hidden">
+              <TruckViewer3D
+                truck={selectedTruck}
+                packed={result.packed}
+                editMode={editMode}
+                onBoxMoved={handleBoxMoved}
+                onRememberRotation={rememberRotation}
+              />
+            </div>
+            <LoadMetricCards packed={result.packed} truck={selectedTruck} />
           </div>
         ) : (
           <div className="flex flex-col items-center justify-center h-full text-gray-600 gap-3 px-6">

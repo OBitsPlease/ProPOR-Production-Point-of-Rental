@@ -480,6 +480,7 @@ function registerIpcHandlers(ipcMain, dialog, shell, win) {
         can_flip:             c.can_flip             !== undefined ? c.can_flip             : 1,
         can_stack_on_others:  c.can_stack_on_others  !== undefined ? c.can_stack_on_others  : 1,
         allow_stacking_on_top:c.allow_stacking_on_top!== undefined ? c.allow_stacking_on_top: 1,
+        stack_similar:        c.stack_similar        !== undefined ? c.stack_similar        : 0,
         max_stack_weight:     c.max_stack_weight     || 0,
         max_stack_qty:        c.max_stack_qty        || 0,
         notes: c.notes || '',

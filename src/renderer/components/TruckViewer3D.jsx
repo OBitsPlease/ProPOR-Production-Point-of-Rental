@@ -7,7 +7,7 @@ const IN_TO_M = 0.0254
 
 // ── Check if two boxes overlap (world inches) ────────────────────────────
 function boxesOverlap(a, b) {
-  const eps = 0.5 // half-inch tolerance
+  const eps = 0.01 // floating-point tolerance only; real case overlap is rejected
   return (
     a.x     < b.x + b.l - eps && a.x + a.l > b.x + eps &&
     a.y     < b.y + b.w - eps && a.y + a.w > b.y + eps &&
@@ -20,7 +20,7 @@ function PackedBox({
   box, clipX, clipY, clipZ, explodeAmount,
   isHovered, onHover, onUnhover,
   isDragging, isOverlapping,
-  editMode, onDragStart,
+  editMode, onDragStart, onSelect,
 }) {
   const meshRef = useRef()
 
@@ -57,6 +57,7 @@ function PackedBox({
         ref={meshRef}
         onPointerOver={(e) => { e.stopPropagation(); onHover(box) }}
         onPointerOut={(e) => { e.stopPropagation(); onUnhover() }}
+        onClick={(e) => { e.stopPropagation(); onSelect(box) }}
         onPointerDown={editMode ? (e) => { e.stopPropagation(); onDragStart(e, box) } : undefined}
       >
         <boxGeometry args={[box.l * IN_TO_M, box.h * IN_TO_M, box.w * IN_TO_M]} />
@@ -158,7 +159,7 @@ function Scene({
   truck, packed, clipX, clipY, clipZ, explodeAmount,
   onHover, onUnhover, hoveredBox,
   editMode, draggingBox, overlappingIds,
-  onDragStart, onDragMove, onDragEnd,
+  onDragStart, onSelect, onDragMove, onDragEnd,
   dragPlaneY, dragIsVertical,
 }) {
   const IN_TO_M_local = IN_TO_M
@@ -208,6 +209,7 @@ function Scene({
           isDragging={draggingBox && draggingBox.id === box.id && draggingBox.unitIndex === box.unitIndex}
           isOverlapping={overlappingIds && overlappingIds.has(`${box.id}-${box.unitIndex}`)}
           onDragStart={onDragStart}
+          onSelect={onSelect}
         />
       ))}
 
@@ -303,8 +305,9 @@ class CanvasErrorBoundary extends React.Component {
   }
 }
 
-export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
+export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved, onRememberRotation }) {
   const [hoveredBox, setHoveredBox] = useState(null)
+  const [selectedBox, setSelectedBox] = useState(null)
   const [explodeAmount, setExplodeAmount] = useState(0)
   const [clipX, setClipX] = useState(truck ? truck.length * IN_TO_M : 100)
   const [clipY, setClipY] = useState(truck ? truck.width * IN_TO_M : 100)
@@ -327,6 +330,39 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
   const packedRef = useRef(packed)
   const snapEnabledRef = useRef(true)
   useEffect(() => { packedRef.current = packed }, [packed])
+
+  const rotateSelected = useCallback((axis) => {
+    if (!selectedBox || !onBoxMoved) return
+    if (axis === 'yaw' && (selectedBox.can_rotate_lr === 0 || selectedBox.can_rotate_lr === false)) return
+    if (axis === 'tip' && (selectedBox.can_tip_side === 0 || selectedBox.can_tip_side === false)) return
+    const current = packedRef.current.find(b => b.id === selectedBox.id && b.unitIndex === selectedBox.unitIndex)
+    if (!current) return
+    const dims = axis === 'yaw'
+      ? { l: current.w, w: current.l, h: current.h, isRotated: !current.isRotated, isTipped: current.isTipped }
+      : { l: current.h, w: current.w, h: current.l, isRotated: current.isRotated, isTipped: !current.isTipped }
+    const rotated = {
+      ...current,
+      ...dims,
+      x: Math.max(0, Math.min(truck.length - 12 - dims.l, current.x)),
+      y: Math.max(0, Math.min(truck.width - dims.w, current.y)),
+      z: Math.max(0, Math.min(truck.height - dims.h, current.z)),
+    }
+    rotated.orientationChanged = rotated.l !== rotated.length || rotated.w !== rotated.width || rotated.h !== rotated.height
+    onBoxMoved(rotated)
+    setSelectedBox(rotated)
+  }, [selectedBox, onBoxMoved, truck])
+
+  useEffect(() => {
+    if (!editMode || !selectedBox) return
+    const onKeyDown = (e) => {
+      if (e.target?.matches('input, textarea, select, [contenteditable="true"]')) return
+      if (e.key.toLowerCase() === 'r') { e.preventDefault(); rotateSelected('yaw') }
+      if (e.key.toLowerCase() === 't') { e.preventDefault(); rotateSelected('tip') }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [editMode, selectedBox, rotateSelected])
+
 
   if (!truck) {
     return (
@@ -368,10 +404,17 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
       : box.z * IN_TO_M                   // floor height in world Y
 
     setDragPlaneY(planeVal)
+    // Keep the clicked point anchored to the cursor instead of snapping the box center to it.
+    const point = e.point
+    const offset = point ? {
+      dx: point.x / IN_TO_M - box.x,
+      dy: point.z / IN_TO_M - box.y,
+      dz: point.y / IN_TO_M - box.z,
+    } : { dx: box.l / 2, dy: box.w / 2, dz: box.h / 2 }
     dragBoxRef.current = { ...box }
     setDraggingBox({ ...box })
-    setDragOffset({ dx: 0, dy: 0, dz: 0 })
-    dragOffsetRef.current = { dx: 0, dy: 0, dz: 0 }
+    dragOffsetRef.current = offset
+    setDragOffset(offset)
   }, [editMode])
 
   const handleDragMove = useCallback((worldPoint) => {
@@ -382,74 +425,72 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
     let rawX, rawY, rawZ
     if (isVert) {
       // world: x→x, y→z(height), z→y(width) in inches
-      rawX = worldPoint.x / IN_TO_M - box.l / 2
+      rawX = worldPoint.x / IN_TO_M - (dragOffsetRef.current?.dx ?? box.l / 2)
       rawY = box.y                                 // keep y fixed
-      rawZ = worldPoint.y / IN_TO_M - box.h / 2   // vertical = world Y
+      rawZ = worldPoint.y / IN_TO_M - (dragOffsetRef.current?.dz ?? box.h / 2)   // vertical = world Y
     } else {
       // floor plane: world x→x, world z→y(width), y is floor
-      rawX = worldPoint.x / IN_TO_M - box.l / 2
-      rawY = worldPoint.z / IN_TO_M - box.w / 2
+      rawX = worldPoint.x / IN_TO_M - (dragOffsetRef.current?.dx ?? box.l / 2)
+      rawY = worldPoint.z / IN_TO_M - (dragOffsetRef.current?.dy ?? box.w / 2)
       rawZ = box.z                                 // keep height fixed
     }
 
-    const snapped = snapAndClamp(box, rawX, rawY, rawZ)
-
-    // Proximity snap to nearby case faces (only when snap is enabled)
-    if (snapEnabledRef.current) {
-      const snapOthers = packedRef.current.filter(b =>
-        !(b.id === box.id && b.unitIndex === box.unitIndex)
-      )
-      if (isVert) {
-        // Vertical mode: snap to nearest stacking level (top face of any case)
-        const levels = [0, ...snapOthers.map(b => b.z + b.h)].sort((a, b) => a - b)
-        let bestLevel = snapped.z
-        let bestDist = Infinity
-        for (const lvl of levels) {
-          const d = Math.abs(snapped.z - lvl)
-          if (d < bestDist) { bestDist = d; bestLevel = lvl }
-        }
-        snapped.z = bestLevel
-      } else {
-        // Floor mode: snap to adjacent case faces in X and Y
-        const SNAP_DIST = 8 // inches
-        for (const other of snapOthers) {
-          // X axis: snap left face of box to right face of other, or right to left, or align
-          const faces = [
-            { test: Math.abs(snapped.x - (other.x + other.l)), apply: () => { snapped.x = other.x + other.l } },
-            { test: Math.abs(snapped.x + box.l - other.x),    apply: () => { snapped.x = other.x - box.l } },
-            { test: Math.abs(snapped.x - other.x),            apply: () => { snapped.x = other.x } },
-            { test: Math.abs(snapped.x + box.l - (other.x + other.l)), apply: () => { snapped.x = other.x + other.l - box.l } },
-          ]
-          const bestX = faces.reduce((a, b) => a.test < b.test ? a : b)
-          if (bestX.test < SNAP_DIST) bestX.apply()
-          // Y axis
-          const facesY = [
-            { test: Math.abs(snapped.y - (other.y + other.w)), apply: () => { snapped.y = other.y + other.w } },
-            { test: Math.abs(snapped.y + box.w - other.y),    apply: () => { snapped.y = other.y - box.w } },
-            { test: Math.abs(snapped.y - other.y),            apply: () => { snapped.y = other.y } },
-            { test: Math.abs(snapped.y + box.w - (other.y + other.w)), apply: () => { snapped.y = other.y + other.w - box.w } },
-          ]
-          const bestY = facesY.reduce((a, b) => a.test < b.test ? a : b)
-          if (bestY.test < SNAP_DIST) bestY.apply()
-        }
-        // Re-clamp after proximity snap
-        snapped.x = Math.max(0, Math.min(truck.length - 12 - box.l, snapped.x))
-        snapped.y = Math.max(0, Math.min(truck.width - box.w, snapped.y))
-      }
-    } else if (isVert) {
-      // Snap OFF in vertical mode: just keep z free (only truck bounds clamp from snapAndClamp)
-    }
-
-    // Overlap check
+    const proposed = snapAndClamp(box, rawX, rawY, rawZ)
     const others = packedRef.current.filter(b =>
       !(b.id === box.id && b.unitIndex === box.unitIndex)
     )
+    const collides = (pos) => {
+      const candidate = { ...box, ...pos }
+      return others.some(other => boxesOverlap(candidate, other))
+    }
+
+    let snapped = proposed
+    if (snapEnabledRef.current) {
+      const SNAP_DIST = 8
+      const candidates = [proposed]
+      if (isVert) {
+        const levels = [0, ...others.map(b => b.z + b.h)]
+        for (const level of levels) {
+          if (Math.abs(level - proposed.z) <= SNAP_DIST) {
+            candidates.push(snapAndClamp(box, proposed.x, proposed.y, level))
+          }
+        }
+      } else {
+        const xPositions = [proposed.x]
+        const yPositions = [proposed.y]
+        for (const other of others) {
+          const xs = [other.x + other.l, other.x - box.l, other.x, other.x + other.l - box.l]
+          const ys = [other.y + other.w, other.y - box.w, other.y, other.y + other.w - box.w]
+          xs.forEach(x => { if (Math.abs(x - proposed.x) <= SNAP_DIST) xPositions.push(x) })
+          ys.forEach(y => { if (Math.abs(y - proposed.y) <= SNAP_DIST) yPositions.push(y) })
+        }
+        for (const x of xPositions) {
+          for (const y of yPositions) candidates.push(snapAndClamp(box, x, y, proposed.z))
+        }
+      }
+
+      const unique = [...new Map(candidates.map(pos => [`${pos.x},${pos.y},${pos.z}`, pos])).values()]
+      const valid = unique.filter(pos => !collides(pos))
+      if (valid.length) {
+        snapped = valid.reduce((best, pos) => {
+          const d = (pos.x - proposed.x) ** 2 + (pos.y - proposed.y) ** 2 + (pos.z - proposed.z) ** 2
+          const bestD = (best.x - proposed.x) ** 2 + (best.y - proposed.y) ** 2 + (best.z - proposed.z) ** 2
+          return d < bestD ? pos : best
+        }, valid[0])
+      }
+    }
+
+    // Never preview or commit an overlapping placement. Keep the last valid point while the cursor crosses obstacles.
     const candidate = { ...box, ...snapped }
     const hits = new Set()
-    for (const b of others) {
-      if (boxesOverlap(candidate, b)) hits.add(`${b.id}-${b.unitIndex}`)
+    for (const other of others) {
+      if (boxesOverlap(candidate, other)) hits.add(`${other.id}-${other.unitIndex}`)
     }
-    setOverlappingIds(hits.size > 0 ? hits : null)
+    if (hits.size > 0) {
+      setOverlappingIds(hits)
+      return
+    }
+    setOverlappingIds(null)
 
     // Update dragging box position for live preview
     const updated = { ...box, ...snapped }
@@ -463,7 +504,9 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
     dragBoxRef.current = null
     setDraggingBox(null)
     setOverlappingIds(null)
-    if (onBoxMoved) onBoxMoved(box)
+    const original = packedRef.current.find(b => b.id === box.id && b.unitIndex === box.unitIndex)
+    const changed = original && (original.x !== box.x || original.y !== box.y || original.z !== box.z)
+    if (changed && onBoxMoved) onBoxMoved(box)
   }, [onBoxMoved])
 
   // Build the packed array with dragging box substituted in for live preview
@@ -556,6 +599,15 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
         )}
       </div>
 
+      {editMode && selectedBox && (
+        <div className="absolute top-12 left-3 z-20 flex flex-wrap items-center gap-2 rounded-lg border border-dark-500 bg-dark-800/95 p-2 shadow-xl">
+          <span className="max-w-40 truncate px-1 text-xs font-medium text-white">{selectedBox.name}</span>
+          <button className="btn-secondary !py-1 !px-2 text-xs disabled:opacity-40" disabled={selectedBox.can_rotate_lr === 0 || selectedBox.can_rotate_lr === false} onClick={() => rotateSelected('yaw')} title="Rotate left/right (R)">Rotate L/R <kbd className="ml-1 text-gray-500">R</kbd></button>
+          <button className="btn-secondary !py-1 !px-2 text-xs disabled:opacity-40" disabled={selectedBox.can_tip_side === 0 || selectedBox.can_tip_side === false} onClick={() => rotateSelected('tip')} title="Tip onto a side (T)">Tip <kbd className="ml-1 text-gray-500">T</kbd></button>
+          <button className="btn-primary !py-1 !px-2 text-xs" onClick={() => onRememberRotation?.(selectedBox)} title="Remember this case orientation, not its position">Remember Rotation</button>
+        </div>
+      )}
+
       {/* Canvas */}
       <div className="flex-1 relative">
         {webglFailed ? (
@@ -621,6 +673,7 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
               explodeAmount={explodeAmount}
               onHover={setHoveredBox}
               onUnhover={() => setHoveredBox(null)}
+              onSelect={setSelectedBox}
               hoveredBox={hoveredBox}
               editMode={editMode}
               draggingBox={draggingBox}
@@ -649,7 +702,7 @@ export default function TruckViewer3D({ truck, packed, editMode, onBoxMoved }) {
         {/* Overlap warning */}
         {overlappingIds && overlappingIds.size > 0 && (
           <div className="absolute bottom-4 left-1/2 -translate-x-1/2 bg-red-900/80 border border-red-500 text-red-200 text-xs px-3 py-1.5 rounded-lg pointer-events-none">
-            ⚠ Overlapping {overlappingIds.size} case{overlappingIds.size > 1 ? 's' : ''} — release to place anyway or drag clear
+            ⚠ Blocked by {overlappingIds.size} case{overlappingIds.size > 1 ? 's' : ''} — move to a clear position
           </div>
         )}
       </div>
